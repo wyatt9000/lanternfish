@@ -23,16 +23,18 @@ namespace Lanternfish.Lyrics
 
     internal sealed class LyricsSnapshot
     {
-        public LyricsSnapshot(string? trackId, LyricsLoadState state, LyricDocument? document)
+        public LyricsSnapshot(string? trackId, LyricsLoadState state, LyricDocument? document, bool fromExternal = false)
         {
             TrackId = trackId;
             State = state;
             Document = document;
+            FromExternal = fromExternal;
         }
 
         public string? TrackId { get; }
         public LyricsLoadState State { get; }
         public LyricDocument? Document { get; }
+        internal bool FromExternal { get; }
     }
 
     /// <summary>
@@ -52,6 +54,12 @@ namespace Lanternfish.Lyrics
         private readonly LrcLibLyricsProvider _externalProvider;
         private readonly LatestLyricRequestGate _requestGate = new();
         private readonly object _stateLock = new();
+        // Cancellation is not completion. Keep at most one lyric lookup in
+        // flight across both providers, even if a retired provider is slow.
+        private readonly SemaphoreSlim _lookupGate = new(1, 1);
+        private string? _selectionSourceId;
+        private WeakReference<LyricsSnapshot>? _suspended;
+        private bool _restoreExternalCache;
         private CancellationTokenSource? _requestCancellation;
         private bool _isForeground = true;
         private bool _disposed;
@@ -75,7 +83,7 @@ namespace Lanternfish.Lyrics
             _externalProvider = externalProvider ?? throw new ArgumentNullException(nameof(externalProvider));
             _engine.CurrentTrackChanged += OnPlaybackSelectionChanged;
             _engine.QueueChanged += OnPlaybackSelectionChanged;
-            ScheduleCurrent(preserveAvailable: false);
+            ScheduleCurrent();
         }
 
         public LyricsSnapshot Current => _current;
@@ -86,40 +94,54 @@ namespace Lanternfish.Lyrics
 
         public void EnterBackground()
         {
+            CancellationTokenSource? retired;
             lock (_stateLock)
             {
+                if (_disposed || !_isForeground) return;
                 _isForeground = false;
-                CancelLocked();
+                retired = RetireLocked();
+                if (_current.Document != null) _suspended = new WeakReference<LyricsSnapshot>(_current);
+                _restoreExternalCache = _current.Document != null && _current.FromExternal;
+                if (_current.TrackId != null)
+                    _current = new LyricsSnapshot(_current.TrackId, LyricsLoadState.PausedForResources, null);
             }
+            CancellationCleanup.CancelAndDispose(retired);
             _cache.TrimMemory();
         }
 
-        public void LeaveBackground()
-        {
-            lock (_stateLock) _isForeground = true;
-            ScheduleCurrent(preserveAvailable: true);
-        }
+        public void LeaveBackground() => ScheduleCurrent(resuming: true);
 
         public void TrimMemoryAndCancel()
         {
-            lock (_stateLock) CancelLocked();
+            PausePending();
             _cache.TrimMemory();
-            var current = _current;
-            if (current.State == LyricsLoadState.WaitingForStablePlayback ||
-                current.State == LyricsLoadState.Loading)
-            {
-                Publish(new LyricsSnapshot(current.TrackId, LyricsLoadState.PausedForResources, null));
-            }
         }
 
-        public async Task ClearCacheAsync(CancellationToken ct = default)
+        public Task ClearCacheAsync(CancellationToken ct = default)
         {
-            lock (_stateLock) CancelLocked();
-            await _cache.ClearAsync(ct).ConfigureAwait(false);
+            PausePending(clearResume: true);
+            return _cache.ClearAsync(ct);
         }
 
-        private void OnPlaybackSelectionChanged(object sender, EventArgs e)
-            => ScheduleCurrent(preserveAvailable: false);
+        private void PausePending(bool clearResume = false)
+        {
+            CancellationTokenSource? retired;
+            bool changed;
+            lock (_stateLock)
+            {
+                if (_disposed) return;
+                retired = RetireLocked();
+                _suspended = null;
+                if (clearResume) _restoreExternalCache = false;
+                changed = _current.State == LyricsLoadState.WaitingForStablePlayback ||
+                    _current.State == LyricsLoadState.Loading;
+                if (changed) _current = new LyricsSnapshot(_current.TrackId, LyricsLoadState.PausedForResources, null);
+            }
+            CancellationCleanup.CancelAndDispose(retired);
+            if (changed) Changed?.Invoke(this, EventArgs.Empty);
+        }
+
+        private void OnPlaybackSelectionChanged(object? sender, EventArgs e) => ScheduleCurrent();
 
         /// <summary>
         /// R5's trigger site (glm-work.md §4.1): the LRCLIB fallback attempt is gated on the
@@ -134,7 +156,7 @@ namespace Lanternfish.Lyrics
         /// this session; and the Settings toggle is on. <see cref="LrcLibLyricsProvider"/> itself
         /// owns the network-reachability and rate/error handling, so a genuine miss (offline,
         /// LRCLIB down, no match) degrades silently - no toast, no error text, see
-        /// <see cref="LoadExternalFallbackAsync"/>.
+        /// <see cref="LoadAsync"/>.
         /// </summary>
         public void NotifyLyricsSurfaceVisible()
         {
@@ -148,7 +170,7 @@ namespace Lanternfish.Lyrics
                 if (_disposed || !_isForeground) return;
                 if (_current.State != LyricsLoadState.NotFound) return;
                 track = _engine.CurrentTrack;
-                if (track == null || !string.Equals(track.Id, _current.TrackId, StringComparison.Ordinal)) return;
+                if (track == null || track.SourceId != _selectionSourceId || track.Id != _current.TrackId) return;
                 if (string.Equals(_externalAttemptTrackId, track.Id, StringComparison.Ordinal)) return;
                 if (_requestCancellation == null) return;
 
@@ -156,219 +178,164 @@ namespace Lanternfish.Lyrics
                 token = _requestCancellation.Token;
 
                 // Reuses the same generation gate the source-native lookup already runs on -
-                // a track/queue change still invalidates this attempt via CancelLocked, exactly
+                // a track/queue change still invalidates this attempt via RetireLocked, exactly
                 // like it would for a still-in-flight source lookup.
                 generation = _requestGate.Begin();
             }
 
-            PublishIfCurrent(generation, new LyricsSnapshot(track.Id, LyricsLoadState.Loading, null));
-            _ = LoadExternalFallbackAsync(track, generation, token);
+            _ = LoadAsync(track, generation, token, external: true);
         }
 
-        private async Task LoadExternalFallbackAsync(Track scheduledTrack, long generation, CancellationToken ct)
+        private void ScheduleCurrent(bool resuming = false)
         {
-            try
-            {
-                var cached = await _cache.TryGetAsync(
-                    scheduledTrack,
-                    _externalProvider.LyricsProviderId,
-                    _externalProvider.LyricsProviderVersion,
-                    ct).ConfigureAwait(false);
-                if (cached.IsHit)
-                {
-                    PublishIfCurrent(
-                        generation,
-                        new LyricsSnapshot(
-                            scheduledTrack.Id,
-                            cached.IsNegative ? LyricsLoadState.NotFound : LyricsLoadState.Available,
-                            cached.Document));
-                    // Deliberately no toast here: a cache hit isn't a fresh network fetch, and
-                    // firing it every time the overlay reopens for the same track would turn a
-                    // "surprising, worth telling you" event into routine noise.
-                    return;
-                }
-
-                var document = await _externalProvider.GetLyricsAsync(scheduledTrack, ct).ConfigureAwait(false);
-                if (document == null || document.Lines.Count == 0)
-                {
-                    await _cache.PutNegativeAsync(
-                        scheduledTrack,
-                        _externalProvider.LyricsProviderId,
-                        _externalProvider.LyricsProviderVersion,
-                        ct).ConfigureAwait(false);
-                    PublishIfCurrent(
-                        generation,
-                        new LyricsSnapshot(scheduledTrack.Id, LyricsLoadState.NotFound, null));
-                    return;
-                }
-
-                await _cache.PutPositiveAsync(
-                    scheduledTrack,
-                    _externalProvider.LyricsProviderId,
-                    _externalProvider.LyricsProviderVersion,
-                    document,
-                    ct).ConfigureAwait(false);
-                PublishIfCurrent(
-                    generation,
-                    new LyricsSnapshot(scheduledTrack.Id, LyricsLoadState.Available, document));
-                RaiseExternalLyricsFetched();
-            }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested)
-            {
-                // Latest request wins; cancellation is an expected state transition.
-            }
-            catch
-            {
-                // Provider/cache failures are lyric misses, never playback failures - same
-                // contract as the source-native path in LoadCurrentAsync.
-                PublishIfCurrent(
-                    generation,
-                    new LyricsSnapshot(scheduledTrack.Id, LyricsLoadState.NotFound, null));
-            }
-        }
-
-        private void RaiseExternalLyricsFetched() => ExternalLyricsFetched?.Invoke(this, EventArgs.Empty);
-
-        private void ScheduleCurrent(bool preserveAvailable)
-        {
-            Track? track;
-            CancellationToken token;
+            Track? scheduled = null;
+            bool restoreExternal = false;
+            CancellationTokenSource? retired;
+            CancellationToken token = default;
             long generation;
             lock (_stateLock)
             {
-                if (_disposed || !_isForeground) return;
-                CancelLocked();
-                _externalAttemptTrackId = null;
-                track = _engine.CurrentTrack;
-                if (track == null)
+                if (_disposed) return;
+                if (resuming) _isForeground = true;
+                if (!_isForeground)
                 {
-                    Publish(new LyricsSnapshot(null, LyricsLoadState.Idle, null));
+                    // Even a warm result must not survive a hidden selection change.
+                    _suspended = null;
+                    _restoreExternalCache = false;
                     return;
                 }
-
-                _requestCancellation = new CancellationTokenSource();
-                token = _requestCancellation.Token;
+                retired = RetireLocked();
+                _externalAttemptTrackId = null;
+                var track = _engine.CurrentTrack;
                 generation = _requestGate.Begin();
+                if (track == null)
+                    _current = new LyricsSnapshot(null, LyricsLoadState.Idle, null);
+                else if (resuming && _selectionSourceId == track.SourceId && _suspended != null &&
+                    _suspended.TryGetTarget(out var previous) && previous.TrackId == track.Id)
+                {
+                    // No native recheck is needed. It could overwrite valid
+                    // online lyrics with a cached native miss after returning.
+                    _current = previous;
+                }
+                else
+                {
+                    scheduled = track;
+                    restoreExternal = resuming && _restoreExternalCache &&
+                        _selectionSourceId == track.SourceId && _current.TrackId == track.Id;
+                    _requestCancellation = new CancellationTokenSource();
+                    token = _requestCancellation.Token;
+                    _current = new LyricsSnapshot(track.Id, LyricsLoadState.WaitingForStablePlayback, null);
+                }
+                _selectionSourceId = track?.SourceId;
+                _suspended = null;
+                _restoreExternalCache = false;
             }
 
-            if (!preserveAvailable ||
-                _current.State != LyricsLoadState.Available ||
-                !string.Equals(_current.TrackId, track.Id, StringComparison.Ordinal))
-            {
-                PublishIfCurrent(
-                    generation,
-                    new LyricsSnapshot(track.Id, LyricsLoadState.WaitingForStablePlayback, null));
-            }
-
-            _ = LoadCurrentAsync(track, generation, token);
+            // Cancel can invoke arbitrary callbacks synchronously.
+            CancellationCleanup.CancelAndDispose(retired);
+            if (!_requestGate.IsCurrent(generation)) return;
+            Changed?.Invoke(this, EventArgs.Empty);
+            if (scheduled != null && _requestGate.IsCurrent(generation))
+                _ = LoadAsync(scheduled, generation, token, external: false, restoreExternal: restoreExternal);
         }
 
-        private async Task LoadCurrentAsync(Track scheduledTrack, long generation, CancellationToken ct)
+        private async Task LoadAsync(Track track, long generation, CancellationToken ct, bool external, bool restoreExternal = false)
         {
+            LyricDocument? document = null;
+            bool fetched = false;
             try
             {
-                await Task.Delay(StablePlaybackDelay, ct).ConfigureAwait(false);
-
-                // Route through the pure policy even while lookahead is disabled so enabling
-                // it later is one measured policy change, not a second scheduler.
-                var plan = LyricRequestPolicy.BuildPrefetchPlan(
-                    _engine.Queue,
-                    _engine.CurrentIndex,
-                    allowNextTracks: false);
-                if (plan.Count == 0 || !SameTrack(plan[0], scheduledTrack)) return;
-                PublishIfCurrent(
-                    generation,
-                    new LyricsSnapshot(scheduledTrack.Id, LyricsLoadState.Loading, null));
-
-                var source = _library.TryGetSource(scheduledTrack.SourceId) as ILyricsSource;
-                if (source == null)
+                if (!external) await Task.Delay(StablePlaybackDelay, ct).ConfigureAwait(false);
+                await _lookupGate.WaitAsync(ct).ConfigureAwait(false);
+                try
                 {
-                    PublishIfCurrent(
-                        generation,
-                        new LyricsSnapshot(scheduledTrack.Id, LyricsLoadState.NotFound, null));
-                    return;
-                }
+                    if (!IsCurrent(track, generation)) return;
+                    if (!external)
+                    {
+                        var plan = LyricRequestPolicy.BuildPrefetchPlan(_engine.Queue, _engine.CurrentIndex, allowNextTracks: false);
+                        if (plan.Count == 0 || !SameTrack(plan[0], track)) return;
+                    }
+                    if (!PublishIfCurrent(track, generation, LyricsLoadState.Loading, null)) return;
 
-                var cached = await _cache.TryGetAsync(
-                    scheduledTrack,
-                    source.LyricsProviderId,
-                    source.LyricsProviderVersion,
-                    ct).ConfigureAwait(false);
-                if (cached.IsHit)
-                {
-                    PublishIfCurrent(
-                        generation,
-                        new LyricsSnapshot(
-                            scheduledTrack.Id,
-                            cached.IsNegative ? LyricsLoadState.NotFound : LyricsLoadState.Available,
-                            cached.Document));
-                    return;
-                }
+                    if (restoreExternal && ExternalLyricsSettings.Enabled)
+                    {
+                        // Previously displayed online lyrics may have been collected.
+                        // Restore only from the private cache; fresh external I/O
+                        // still requires the usual explicit overlay trigger.
+                        var restored = await ReadCacheAsync(track, _externalProvider, ct).ConfigureAwait(false);
+                        if (!IsCurrent(track, generation)) return;
+                        if (restored.Document != null)
+                        {
+                            PublishIfCurrent(track, generation, LyricsLoadState.Available, restored.Document, fromExternal: true);
+                            return;
+                        }
+                    }
 
-                var document = await source.GetLyricsAsync(scheduledTrack, ct).ConfigureAwait(false);
-                if (document == null || document.Lines.Count == 0)
-                {
-                    await _cache.PutNegativeAsync(
-                        scheduledTrack,
-                        source.LyricsProviderId,
-                        source.LyricsProviderVersion,
-                        ct).ConfigureAwait(false);
-                    PublishIfCurrent(
-                        generation,
-                        new LyricsSnapshot(scheduledTrack.Id, LyricsLoadState.NotFound, null));
-                    return;
+                    ILyricsSource? provider = external ? _externalProvider : _library.TryGetSource(track.SourceId) as ILyricsSource;
+                    if (provider != null)
+                    {
+                        var id = provider.LyricsProviderId;
+                        var version = provider.LyricsProviderVersion;
+                        var cached = await ReadCacheAsync(track, provider, ct).ConfigureAwait(false);
+                        if (!IsCurrent(track, generation)) return;
+                        if (cached.IsHit) document = cached.Document;
+                        else if (!external || ExternalLyricsSettings.Enabled)
+                        {
+                            document = await provider.GetLyricsAsync(track, ct).ConfigureAwait(false);
+                            if (!IsCurrent(track, generation)) return;
+                            if (document == null || document.Lines.Count == 0)
+                            {
+                                document = null;
+                                await _cache.PutNegativeAsync(track, id, version, ct).ConfigureAwait(false);
+                            }
+                            else
+                            {
+                                fetched = true;
+                                await _cache.PutPositiveAsync(track, id, version, document, ct).ConfigureAwait(false);
+                            }
+                        }
+                    }
                 }
-
-                await _cache.PutPositiveAsync(
-                    scheduledTrack,
-                    source.LyricsProviderId,
-                    source.LyricsProviderVersion,
-                    document,
-                    ct).ConfigureAwait(false);
-                PublishIfCurrent(
-                    generation,
-                    new LyricsSnapshot(scheduledTrack.Id, LyricsLoadState.Available, document));
+                finally { _lookupGate.Release(); }
             }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested)
-            {
-                // Latest request wins; cancellation is an expected state transition.
-            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { return; }
             catch
             {
-                // Provider/cache failures are lyric misses, never playback failures.
-                PublishIfCurrent(
-                    generation,
-                    new LyricsSnapshot(scheduledTrack.Id, LyricsLoadState.NotFound, null));
+                // A successful response is still useful if the cache write fails.
+                if (!fetched) document = null;
             }
+
+            var state = document == null ? LyricsLoadState.NotFound : LyricsLoadState.Available;
+            if (PublishIfCurrent(track, generation, state, document, fromExternal: external) && external && fetched)
+                ExternalLyricsFetched?.Invoke(this, EventArgs.Empty);
         }
 
-        private void PublishIfCurrent(long generation, LyricsSnapshot snapshot)
+        private async Task<LyricCacheLookup> ReadCacheAsync(Track track, ILyricsSource provider, CancellationToken ct)
         {
-            if (!_requestGate.IsCurrent(generation)) return;
+            try { return await _cache.TryGetAsync(track, provider.LyricsProviderId, provider.LyricsProviderVersion, ct).ConfigureAwait(false); }
+            catch (Exception) when (!ct.IsCancellationRequested) { return LyricCacheLookup.Miss; }
+        }
+
+        private bool IsCurrent(Track track, long generation)
+            => _requestGate.IsCurrent(generation) && _engine.CurrentTrack is Track playing && SameTrack(playing, track);
+
+        private bool PublishIfCurrent(Track track, long generation, LyricsLoadState state, LyricDocument? document, bool fromExternal = false)
+        {
             lock (_stateLock)
             {
-                if (_disposed || !_isForeground || !_requestGate.IsCurrent(generation)) return;
-                _current = snapshot;
+                if (_disposed || !_isForeground || !IsCurrent(track, generation)) return false;
+                _current = new LyricsSnapshot(track.Id, state, document, fromExternal);
             }
             Changed?.Invoke(this, EventArgs.Empty);
+            return IsCurrent(track, generation);
         }
 
-        private void Publish(LyricsSnapshot snapshot)
-        {
-            lock (_stateLock)
-            {
-                if (_disposed) return;
-                _current = snapshot;
-            }
-            Changed?.Invoke(this, EventArgs.Empty);
-        }
-
-        private void CancelLocked()
+        private CancellationTokenSource? RetireLocked()
         {
             _requestGate.Invalidate();
             var cancellation = _requestCancellation;
             _requestCancellation = null;
-            CancellationCleanup.CancelAndDispose(cancellation);
+            return cancellation;
         }
 
         private static bool SameTrack(Track left, Track right)
@@ -377,12 +344,17 @@ namespace Lanternfish.Lyrics
 
         public void Dispose()
         {
+            CancellationTokenSource? retired;
             lock (_stateLock)
             {
                 if (_disposed) return;
                 _disposed = true;
-                CancelLocked();
+                retired = RetireLocked();
+                _current = new LyricsSnapshot(null, LyricsLoadState.Idle, null);
+                _suspended = null;
+                _restoreExternalCache = false;
             }
+            CancellationCleanup.CancelAndDispose(retired);
             _engine.CurrentTrackChanged -= OnPlaybackSelectionChanged;
             _engine.QueueChanged -= OnPlaybackSelectionChanged;
             _cache.TrimMemory();

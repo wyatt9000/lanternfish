@@ -6,6 +6,7 @@ using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using Windows.Storage;
+using Windows.Storage.Search;
 using Windows.Storage.Streams;
 using Lanternfish.Core.Models;
 using Lanternfish.Player.Logic.Lyrics;
@@ -39,10 +40,20 @@ namespace Lanternfish.Lyrics
     {
         private const long DiskLimitBytes = 20L * 1024L * 1024L;
         private const int MemoryRecordLimit = 32;
+        private const uint PageSize = 128;
+        // Amortize eviction for small records near capacity without over-evicting
+        // large records or issuing hundreds of extra deletes in one pass.
+        private const long EvictionReserve = 128 * 1024;
+        private const int MaxExtraDeletes = 32;
         private static readonly TimeSpan NegativeTtl = TimeSpan.FromHours(24);
 
         private readonly SemaphoreSlim _ioGate = new(1, 1);
+        // Private folder: mutations are serialized by _ioGate. Charge the full
+        // size of replacements unless the old size is already known. Missing
+        // bytes from OS cache eviction only make this estimate conservative.
+        private long? _diskBytesUpperBound;
         private readonly object _memoryLock = new();
+        private int _memoryGeneration;
         private readonly Dictionary<string, LyricCacheRecord> _memory = new(StringComparer.Ordinal);
 
         public async Task<LyricCacheLookup> TryGetAsync(
@@ -51,26 +62,21 @@ namespace Lanternfish.Lyrics
             string providerVersion,
             CancellationToken ct)
         {
+            ct.ThrowIfCancellationRequested();
+            int generation = Volatile.Read(ref _memoryGeneration);
             var key = BuildKey(track, providerId, providerVersion);
-            LyricCacheRecord? memoryRecord;
-            lock (_memoryLock) _memory.TryGetValue(key, out memoryRecord);
-            if (memoryRecord != null)
+            lock (_memoryLock)
             {
-                if (memoryRecord.IsNegative && IsNegativeExpired(memoryRecord))
+                ct.ThrowIfCancellationRequested();
+                if (_memory.TryGetValue(key, out var record))
                 {
-                    lock (_memoryLock) _memory.Remove(key);
-                }
-                else
-                {
-                    var touchedMemory = new LyricCacheRecord(
-                        memoryRecord.CreatedUtc,
-                        DateTimeOffset.UtcNow,
-                        memoryRecord.IsNegative,
-                        memoryRecord.Document);
-                    Remember(key, touchedMemory);
-                    return touchedMemory.IsNegative
-                        ? LyricCacheLookup.Negative()
-                        : LyricCacheLookup.Positive(touchedMemory.Document!);
+                    if (record.IsNegative && IsNegativeExpired(record)) _memory.Remove(key);
+                    else
+                    {
+                        _memory[key] = new LyricCacheRecord(record.CreatedUtc, DateTimeOffset.UtcNow,
+                            record.IsNegative, record.Document);
+                        return record.IsNegative ? LyricCacheLookup.Negative() : LyricCacheLookup.Positive(record.Document!);
+                    }
                 }
             }
 
@@ -78,10 +84,13 @@ namespace Lanternfish.Lyrics
             try
             {
                 var folder = await GetFolderAsync(ct).ConfigureAwait(false);
+                ct.ThrowIfCancellationRequested();
                 var file = await TryGetFileAsync(folder, key + ".json", ct).ConfigureAwait(false);
+                ct.ThrowIfCancellationRequested();
                 if (file == null) return LyricCacheLookup.Miss;
 
                 var bytes = await ReadBytesAsync(file, ct).ConfigureAwait(false);
+                ct.ThrowIfCancellationRequested();
                 if (!LyricCacheRecordCodec.TryRead(bytes, out var record) || record == null)
                 {
                     await DeleteQuietlyAsync(file).ConfigureAwait(false);
@@ -99,8 +108,10 @@ namespace Lanternfish.Lyrics
                     DateTimeOffset.UtcNow,
                     record.IsNegative,
                     record.Document);
-                await WriteAtomicLockedAsync(folder, key, touched, ct).ConfigureAwait(false);
-                Remember(key, touched);
+                await WriteAtomicLockedAsync(folder, key, touched, ct, bytes.Length).ConfigureAwait(false);
+                Remember(key, touched, generation, ct);
+                if (_diskBytesUpperBound > DiskLimitBytes)
+                    await EnforceDiskLimitLockedAsync(folder, ct).ConfigureAwait(false);
                 return touched.IsNegative
                     ? LyricCacheLookup.Negative()
                     : LyricCacheLookup.Positive(touched.Document!);
@@ -128,22 +139,34 @@ namespace Lanternfish.Lyrics
 
         public void TrimMemory()
         {
-            lock (_memoryLock) _memory.Clear();
+            lock (_memoryLock)
+            {
+                _memoryGeneration++;
+                _memory.Clear();
+            }
         }
 
         public async Task ClearAsync(CancellationToken ct = default)
         {
-            TrimMemory();
             await _ioGate.WaitAsync(ct).ConfigureAwait(false);
             try
             {
+                TrimMemory();
+                _diskBytesUpperBound = null;
                 var folder = await GetFolderAsync(ct).ConfigureAwait(false);
-                var files = await folder.GetFilesAsync().AsTask(ct).ConfigureAwait(false);
-                foreach (var file in files)
+                while (true)
                 {
                     ct.ThrowIfCancellationRequested();
-                    await file.DeleteAsync(StorageDeleteOption.PermanentDelete).AsTask(ct).ConfigureAwait(false);
+                    var files = await folder.GetFilesAsync(CommonFileQuery.DefaultQuery, 0, PageSize).AsTask(ct).ConfigureAwait(false);
+                    if (files.Count == 0) break;
+                    foreach (var file in files)
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        await file.DeleteAsync(StorageDeleteOption.PermanentDelete).AsTask(ct).ConfigureAwait(false);
+                    }
                 }
+                ct.ThrowIfCancellationRequested();
+                _diskBytesUpperBound = 0;
             }
             finally
             {
@@ -159,6 +182,8 @@ namespace Lanternfish.Lyrics
             LyricDocument? document,
             CancellationToken ct)
         {
+            ct.ThrowIfCancellationRequested();
+            int generation = Volatile.Read(ref _memoryGeneration);
             var key = BuildKey(track, providerId, providerVersion);
             var now = DateTimeOffset.UtcNow;
             var record = new LyricCacheRecord(now, now, isNegative, document);
@@ -167,8 +192,9 @@ namespace Lanternfish.Lyrics
             {
                 var folder = await GetFolderAsync(ct).ConfigureAwait(false);
                 await WriteAtomicLockedAsync(folder, key, record, ct).ConfigureAwait(false);
-                Remember(key, record);
-                await EnforceDiskLimitLockedAsync(folder, ct).ConfigureAwait(false);
+                Remember(key, record, generation, ct);
+                if (!_diskBytesUpperBound.HasValue || _diskBytesUpperBound > DiskLimitBytes)
+                    await EnforceDiskLimitLockedAsync(folder, ct).ConfigureAwait(false);
             }
             finally
             {
@@ -208,6 +234,7 @@ namespace Lanternfish.Lyrics
         private static async Task<byte[]> ReadBytesAsync(StorageFile file, CancellationToken ct)
         {
             var buffer = await FileIO.ReadBufferAsync(file).AsTask(ct).ConfigureAwait(false);
+            ct.ThrowIfCancellationRequested();
             var bytes = new byte[checked((int)buffer.Length)];
             using (var reader = DataReader.FromBuffer(buffer)) reader.ReadBytes(bytes);
             return bytes;
@@ -228,12 +255,15 @@ namespace Lanternfish.Lyrics
             }
         }
 
-        private static async Task WriteAtomicLockedAsync(
+        private async Task WriteAtomicLockedAsync(
             StorageFolder folder,
             string key,
             LyricCacheRecord record,
-            CancellationToken ct)
+            CancellationToken ct,
+            int replacedBytes = 0)
         {
+            ct.ThrowIfCancellationRequested();
+            var bytes = LyricCacheRecordCodec.Write(record);
             var finalName = key + ".json";
             var temporaryName = key + "." + Guid.NewGuid().ToString("N") + ".tmp";
             var temporary = await folder.CreateFileAsync(
@@ -241,15 +271,22 @@ namespace Lanternfish.Lyrics
                 CreationCollisionOption.FailIfExists).AsTask(ct).ConfigureAwait(false);
             try
             {
-                await FileIO.WriteBytesAsync(temporary, LyricCacheRecordCodec.Write(record)).AsTask(ct).ConfigureAwait(false);
+                ct.ThrowIfCancellationRequested();
+                await FileIO.WriteBytesAsync(temporary, bytes).AsTask(ct).ConfigureAwait(false);
+                ct.ThrowIfCancellationRequested();
                 var existing = await TryGetFileAsync(folder, finalName, ct).ConfigureAwait(false);
+                ct.ThrowIfCancellationRequested();
+                var before = _diskBytesUpperBound;
+                _diskBytesUpperBound = null;
                 if (existing != null)
                     await temporary.MoveAndReplaceAsync(existing).AsTask(ct).ConfigureAwait(false);
                 else
                     await temporary.RenameAsync(finalName, NameCollisionOption.FailIfExists).AsTask(ct).ConfigureAwait(false);
+                _diskBytesUpperBound = before + bytes.Length - (existing != null ? replacedBytes : 0);
             }
             catch
             {
+                _diskBytesUpperBound = null;
                 await DeleteQuietlyAsync(temporary).ConfigureAwait(false);
                 throw;
             }
@@ -257,49 +294,68 @@ namespace Lanternfish.Lyrics
 
         private async Task EnforceDiskLimitLockedAsync(StorageFolder folder, CancellationToken ct)
         {
-            var files = await folder.GetFilesAsync().AsTask(ct).ConfigureAwait(false);
+            _diskBytesUpperBound = null;
             var entries = new List<DiskEntry>();
             long total = 0;
-            foreach (var file in files)
+            uint offset = 0;
+            while (true)
             {
                 ct.ThrowIfCancellationRequested();
-                if (!file.Name.EndsWith(".json", StringComparison.OrdinalIgnoreCase))
+                var files = await folder.GetFilesAsync(CommonFileQuery.DefaultQuery, offset, PageSize).AsTask(ct).ConfigureAwait(false);
+                if (files.Count == 0) break;
+                foreach (var file in files)
                 {
-                    await DeleteQuietlyAsync(file).ConfigureAwait(false);
-                    continue;
-                }
-
-                var properties = await file.GetBasicPropertiesAsync().AsTask(ct).ConfigureAwait(false);
-                var size = checked((long)properties.Size);
-                total += size;
-                var lastAccess = properties.DateModified;
-                var memoryKey = Path.GetFileNameWithoutExtension(file.Name);
-                lock (_memoryLock)
-                {
-                    if (_memory.TryGetValue(memoryKey, out var memoryRecord) &&
-                        memoryRecord.AccessedUtc > lastAccess)
+                    ct.ThrowIfCancellationRequested();
+                    var name = file.Name;
+                    if (!name.EndsWith(".json", StringComparison.OrdinalIgnoreCase))
                     {
-                        lastAccess = memoryRecord.AccessedUtc;
+                        // Successful removal shifts the next page to the left.
+                        if (!await DeleteQuietlyAsync(file).ConfigureAwait(false)) offset++;
+                        continue;
                     }
+                    var properties = await file.GetBasicPropertiesAsync().AsTask(ct).ConfigureAwait(false);
+                    var size = checked((long)properties.Size);
+                    total = checked(total + size);
+                    var lastAccess = properties.DateModified;
+                    lock (_memoryLock)
+                    {
+                        if (_memory.TryGetValue(Path.GetFileNameWithoutExtension(name), out var record) &&
+                            record.AccessedUtc > lastAccess) lastAccess = record.AccessedUtc;
+                    }
+                    entries.Add(new DiskEntry(name, size, lastAccess));
+                    offset++;
                 }
-                entries.Add(new DiskEntry(file, size, lastAccess));
             }
 
-            if (total <= DiskLimitBytes) return;
-            entries.Sort((left, right) => left.LastModified.CompareTo(right.LastModified));
-            foreach (var entry in entries)
+            if (total > DiskLimitBytes)
             {
-                await DeleteQuietlyAsync(entry.File).ConfigureAwait(false);
-                total -= entry.Size;
-                lock (_memoryLock) _memory.Remove(Path.GetFileNameWithoutExtension(entry.File.Name));
-                if (total <= DiskLimitBytes) break;
+                entries.Sort((left, right) => left.LastModified.CompareTo(right.LastModified));
+                int extraAttempts = 0;
+                foreach (var entry in entries)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    if (total <= DiskLimitBytes)
+                    {
+                        if (extraAttempts++ >= MaxExtraDeletes ||
+                            total - entry.Size < DiskLimitBytes - EvictionReserve) break;
+                    }
+                    var file = await TryGetFileAsync(folder, entry.Name, ct).ConfigureAwait(false);
+                    ct.ThrowIfCancellationRequested();
+                    if (file != null && !await DeleteQuietlyAsync(file).ConfigureAwait(false)) continue;
+                    total -= entry.Size;
+                    lock (_memoryLock) _memory.Remove(Path.GetFileNameWithoutExtension(entry.Name));
+                }
             }
+            ct.ThrowIfCancellationRequested();
+            _diskBytesUpperBound = total;
         }
 
-        private void Remember(string key, LyricCacheRecord record)
+        private void Remember(string key, LyricCacheRecord record, int generation, CancellationToken ct)
         {
             lock (_memoryLock)
             {
+                ct.ThrowIfCancellationRequested();
+                if (generation != _memoryGeneration) return;
                 if (_memory.Count >= MemoryRecordLimit && !_memory.ContainsKey(key))
                 {
                     string? oldestKey = null;
@@ -316,28 +372,29 @@ namespace Lanternfish.Lyrics
             }
         }
 
-        private static async Task DeleteQuietlyAsync(IStorageItem item)
+        private static async Task<bool> DeleteQuietlyAsync(IStorageItem item)
         {
             try
             {
                 await item.DeleteAsync(StorageDeleteOption.PermanentDelete).AsTask().ConfigureAwait(false);
+                return true;
             }
             catch
             {
-                // Rebuildable cache cleanup is best-effort.
+                return false;
             }
         }
 
-        private sealed class DiskEntry
+        private readonly struct DiskEntry
         {
-            public DiskEntry(StorageFile file, long size, DateTimeOffset lastModified)
+            public DiskEntry(string name, long size, DateTimeOffset lastModified)
             {
-                File = file;
+                Name = name;
                 Size = size;
                 LastModified = lastModified;
             }
 
-            public StorageFile File { get; }
+            public string Name { get; }
             public long Size { get; }
             public DateTimeOffset LastModified { get; }
         }

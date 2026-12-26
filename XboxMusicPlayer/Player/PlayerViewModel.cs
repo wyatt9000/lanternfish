@@ -267,20 +267,27 @@ namespace Lanternfish.Player
             if (position < TimeSpan.Zero) position = TimeSpan.Zero;
             if (duration > TimeSpan.Zero && position > duration) position = duration;
 
+            bool rewound = position < _position;
+            bool elapsedChanged = WholeSeconds(position) != WholeSeconds(_position);
+            long previousRemaining = _duration > TimeSpan.Zero ? WholeSeconds(_duration - _position) : -1;
+            long remaining = duration > TimeSpan.Zero ? WholeSeconds(duration - position) : -1;
+
             Set(ref _position, position, nameof(Position));
             Set(ref _duration, duration, nameof(Duration));
             Set(ref _canSeek, hasTrack && duration > TimeSpan.Zero, nameof(CanSeek));
             Set(ref _isPlaying, session.PlaybackState == MediaPlaybackState.Playing, nameof(IsPlaying));
-            Set(ref _elapsedText, Format(position), nameof(ElapsedText));
-            Set(ref _remainingText,
-                duration > TimeSpan.Zero ? "-" + Format(duration - position) : string.Empty,
-                nameof(RemainingText));
+            if (elapsedChanged) Set(ref _elapsedText, Format(position), nameof(ElapsedText));
+            if (remaining != previousRemaining)
+                Set(ref _remainingText, remaining >= 0 ? "-" + Format(duration - position) : string.Empty,
+                    nameof(RemainingText));
 
             // Lyric follow rides the existing 250ms progress tick rather than a timer of its
             // own. A line boundary is never tighter than that, and adding a second clock to
             // the Player would mean two sources of truth for "where are we".
-            UpdateActiveLyricLine();
+            UpdateActiveLyricLine(rewound);
         }
+
+        private static long WholeSeconds(TimeSpan value) => value.Ticks / TimeSpan.TicksPerSecond;
 
         internal void SuspendPresentation()
         {
@@ -305,7 +312,7 @@ namespace Lanternfish.Player
             CurrentTrackPresentationChanged?.Invoke(this, EventArgs.Empty);
         }
 
-        private void OnCurrentTrackChanged(object sender, EventArgs e)
+        private void OnCurrentTrackChanged(object? sender, EventArgs e)
         {
             RunOnUi(() =>
             {
@@ -318,10 +325,10 @@ namespace Lanternfish.Player
             });
         }
 
-        private void OnQueueChanged(object sender, EventArgs e)
+        private void OnQueueChanged(object? sender, EventArgs e)
             => RunOnUi(RebuildQueueRows);
 
-        private void OnPlayModeChanged(object sender, EventArgs e)
+        private void OnPlayModeChanged(object? sender, EventArgs e)
         {
             RunOnUi(() =>
             {
@@ -346,17 +353,27 @@ namespace Lanternfish.Player
             });
         }
 
-        private void OnPersonalChanged(object sender, EventArgs e)
+        private void OnPersonalChanged(object? sender, EventArgs e)
             => RunOnUi(RefreshLikeState);
 
-        private void OnLyricsChanged(object sender, EventArgs e)
+        private void OnLyricsChanged(object? sender, EventArgs e)
             => RunOnUi(RefreshLyricsSnapshot);
 
-        private void OnExternalLyricsFetched(object sender, EventArgs e)
+        private void OnExternalLyricsFetched(object? sender, EventArgs e)
             => RunOnUi(() => ExternalLyricsFetched?.Invoke(this, EventArgs.Empty));
+
+        // Match NowPlayingPage.ApplySurfaceState; only visible lyrics need rows.
+        private bool ShowsLyrics => _surfaceState.Mode == PlayerMode.Main &&
+            _surfaceState.LyricsVisible && !_surfaceState.UiHidden;
 
         private void RefreshLyricsSnapshot()
         {
+            if (!ShowsLyrics || !AppForegroundState.IsForeground)
+            {
+                RebuildLyricLines(null);
+                return;
+            }
+
             var snapshot = _lyrics.Current;
             string text;
             string detail = string.Empty;
@@ -405,7 +422,8 @@ namespace Lanternfish.Player
         /// </summary>
         private void RebuildLyricLines(Lanternfish.Player.Logic.Lyrics.LyricDocument? document)
         {
-            LyricLines.Clear();
+            if (document == null && LyricLines.Count == 0 && !_lyricsAreSynced) return;
+            if (LyricLines.Count != 0) LyricLines.Clear();
             _activeLyricLineIndex = -1;
             _lyricsAreSynced = false;
 
@@ -443,7 +461,7 @@ namespace Lanternfish.Player
         /// one line most of the time, and the loop below stays correct after a seek because
         /// it restarts from zero whenever the position went backwards.
         /// </summary>
-        private void UpdateActiveLyricLine()
+        private void UpdateActiveLyricLine(bool rewound = false)
         {
             if (!_lyricsAreSynced || LyricLines.Count == 0)
             {
@@ -451,8 +469,8 @@ namespace Lanternfish.Player
                 return;
             }
 
-            int index = -1;
-            for (int i = 0; i < LyricLines.Count; i++)
+            int index = rewound ? -1 : _activeLyricLineIndex;
+            for (int i = index + 1; i < LyricLines.Count; i++)
             {
                 var start = LyricLines[i].Start;
                 if (!start.HasValue) continue;
@@ -489,7 +507,7 @@ namespace Lanternfish.Player
             }
         }
 
-        private void OnPlaybackError(object sender, PlaybackErrorEventArgs e)
+        private void OnPlaybackError(object? sender, PlaybackErrorEventArgs e)
         {
             RunOnUi(() =>
             {
@@ -586,7 +604,9 @@ namespace Lanternfish.Player
         private void SetSurfaceState(PlayerSurfaceState state)
         {
             if (ReferenceEquals(_surfaceState, state)) return;
+            bool wasShowingLyrics = ShowsLyrics;
             _surfaceState = state;
+            if (wasShowingLyrics != ShowsLyrics) RefreshLyricsSnapshot();
             OnPropertyChanged(nameof(SurfaceState));
             SurfaceStateChanged?.Invoke(this, EventArgs.Empty);
         }
@@ -610,7 +630,7 @@ namespace Lanternfish.Player
 
         private bool Set<T>(ref T field, T value, string propertyName)
         {
-            if (Equals(field, value)) return false;
+            if (EqualityComparer<T>.Default.Equals(field, value)) return false;
             field = value;
             OnPropertyChanged(propertyName);
             return true;

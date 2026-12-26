@@ -7,6 +7,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Windows.Networking.Connectivity;
 using Lanternfish.Core.Models;
+using Lanternfish.Core.Sources;
 using Lanternfish.Player.Logic.Lyrics;
 
 namespace Lanternfish.Lyrics
@@ -26,10 +27,10 @@ namespace Lanternfish.Lyrics
     ///
     /// A provider failure here is a lyric miss, never a playback fault: every exception this
     /// class can throw is caught and turned into null, mirroring the exact shape
-    /// <see cref="LyricsService.LoadCurrentAsync"/> already uses around a source's own
+    /// <see cref="LyricsService"/> already uses around a source's own
     /// <c>GetLyricsAsync</c>.
     /// </summary>
-    internal sealed class LrcLibLyricsProvider
+    internal sealed class LrcLibLyricsProvider : ILyricsSource
     {
         // LRCLIB blocks requests carrying a missing or generic User-Agent outright - this is not
         // a soft throttle, it's a hard 400. The contact address is the app's own support inbox
@@ -55,13 +56,16 @@ namespace Lanternfish.Lyrics
 
             try
             {
+                ct.ThrowIfCancellationRequested();
                 if (!IsNetworkReachable()) return null;
 
                 using var response = await _http.GetAsync(BuildRequestUri(track), ct).ConfigureAwait(false);
+                ct.ThrowIfCancellationRequested();
                 if (!response.IsSuccessStatusCode) return null;
 
                 // netstandard2.0 surface (CLAUDE.md's .NET Native rule) - no ReadAsStringAsync(ct).
                 var json = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
+                ct.ThrowIfCancellationRequested();
                 var candidate = LrcLibResponseParser.ParseBestCandidate(json, track.Duration);
                 if (candidate == null) return null;
 

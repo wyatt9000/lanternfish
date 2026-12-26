@@ -14,43 +14,40 @@
 
 ---
 
-## Worktree for the background playback PR (2026-12-17)
+## Worktree for the background playback PR (2026-12-26)
 
 [Draft PR #3](https://github.com/TheTriviali/lanternfish/pull/3) targets D2 and related D1/D9
 checks on base `57983ce94864bae773ae591970175ea9d2bff4e0`. The 0.7.0 notes below are historical.
 
-- Hiding stops visual work and sample capture, releases decoded art and retires catalog,
-  search and USB work. Browse detaches collapsed Albums, Artists and Songs projections.
-  The selected collection survives. Reopening an evicted tab costs a rebuild. Existing
-  Songs rows wait for a full refresh and retain identity by source, ID and occurrence.
-- Queue binders resolve ranked candidates directly and belong to individual occurrences.
-  Moving an item preserves its request. Removal, replacement or disposal retires it.
-  MediaPlayer, full native queue, traversal, EQ, buffering, quality and persisted data remain.
-- Debug emits event-driven `[BackgroundMemory]` samples at launch, background transitions,
-  limit changes and pressure. Correlate usage, incoming limits and previous execution state
-  with platform diagnostics. The managed Release assembly contains no trace calls.
+- Background entry stops visual work, sample capture and presentation polling, releases decoded
+  art, retires catalog/search/USB operations, detaches inactive Browse lists and drops strong
+  lyric document/row references. The selected Browse list and full native queue survive.
+- Lazy bindings belong to individual queue occurrences; stale work loses publication rights.
+  Lyrics use one lookup slot across providers, conservative paged cache accounting and bounded
+  additional eviction. A collected online result can restore from disk after returning without
+  fresh external network access. The existing media pipeline, quality, EQ and SMTC remain.
+- Debug emits event-driven `[BackgroundMemory]` samples. The managed Release assembly contains
+  zero trace calls.
 
-**Verified application source** `67b4b2c5975fd094b1987c0d3907907409911a03`,
-tree `ee250fa7067c7c79e94e1de02766f7570ab7573a`. Release portable suites passed 290/290
-(76 Personal, 214 Player Logic, zero skips). Source-linked scenarios passed 75/75.
-The 31 new cases passed 6/31 on `fa769d3`. All six C# 9 reference checks passed with
-matching warning messages and counts, real MVVM generation and synthetic XAML fields.
+**Verified application source** `fd6cd9346894b78a8acd9e31eb2d904041fad8f9`,
+tree `dde286ec51bcb7e4f00a5371932a0836e65da4c8`. Portable Release tests passed 290/290
+(76 Personal, 214 Player Logic, zero skips). Source-linked scenarios passed 116/116, including
+41 lyrics/presentation cases (19/41 on the preceding draft). All six C# 9 reference checks passed
+with matching existing warning counts, real MVVM generation and synthetic XAML fields.
 
-In a managed fixture, 20,002 inactive Browse rows remained reachable after hiding on
-`fa769d3`, zero on this revision. Median test-thread allocations for a cached 20,000-song
-return fell from 6,007,064 to 3,696 bytes. For 1,000 two-candidate binds the median fell
-from 1,016,000 to 144,000 bytes. These results cannot establish Xbox memory use or stability.
-[Receipts and device plan](https://github.com/wyattowalsh/lanternfish/tree/2831400cb753c40aaa6c7997c7ec45938e31eae0/validation/retention-followup) ·
-[Earlier presentation tests](https://github.com/wyattowalsh/lanternfish/tree/577f8d441e163b4309d04cec2d38253ed321cf1d/validation/presentation-followup) ·
-[USB](https://github.com/wyattowalsh/lanternfish/tree/979be34ead9dc955c0e9cf22ff906c2fec873bb0/validation/usb-followup) ·
-[Catalog and queue](https://github.com/wyattowalsh/lanternfish/tree/b6f1463d7406f2e8163e9c0ed1169c130e44789f/validation/followup).
+In synchronous fixtures, 50 cache writes needed 2,001 metadata reads, previously 101,275;
+a closed 2,000-line overlay materialized zero rows. During 2,400 paused ticks managed allocations
+fell from 249,600 bytes to zero. Prior Browse/queue improvements and tradeoffs remain documented.
+[Latest evidence and ordered remaining work](https://github.com/wyatt9000/lanternfish/tree/bd3a67a24d44a3dd1c77e24b96650de158fb0d9c/validation/lyrics-followup)
+· [Prior Browse/queue evidence](https://github.com/wyatt9000/lanternfish/tree/2831400cb753c40aaa6c7997c7ec45938e31eae0/validation/retention-followup).
 
-**Keep draft.** Hosted validation never reached a build. Windows Debug x64 and Release
-x64 SideloadOnly still need compiled XAML, WinMD export, native C++, both ILC stages,
-packaging and deployment. Verify activation, onboarding, controller focus, artwork,
-renderer restore, USB changes, mixed queues, failover, gapless, shuffle, repeat, EQ and
-SMTC. The Xbox One S exit needs reproduction during gameplay. Its cause and support
-for that device remain unconfirmed.
+**Keep draft.** Windows Debug x64 and Release x64 SideloadOnly still need real XAML, WinMD export,
+native C++, both ILC stages and packaging. Hosted build steps have never run. Verify actual
+controller focus, scrolling, artwork, renderer/lyrics restore, USB, all remote sources and mixed
+queue behavior, including failover, gapless, shuffle, repeat, EQ and SMTC. Reproduce and compare
+the reported Xbox One S exit in retail gameplay, separately from Dev Mode and Debug. The source
+and synthetic results do not establish console memory usage, crash cause or Xbox One S support.
+Only tune native media retention/prefetch when measured playback and memory data justify it.
 
 ### Upstream baseline notes (2026-08-17)
 

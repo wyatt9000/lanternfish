@@ -1,0 +1,8 @@
+closed_lyric_rows=0
+PASS Overlay
+PASS SeekAndFollow
+PASS Unsynced
+PASS OffsetAndTies
+PASS FractionalProgress
+PASS HiddenTicks
+6/6 passed

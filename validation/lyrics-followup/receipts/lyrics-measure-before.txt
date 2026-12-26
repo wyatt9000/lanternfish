@@ -1,0 +1,9 @@
+run=0 metadata_reads=101275 listings=50 max_page=2050 allocated_bytes=19844704
+run=1 metadata_reads=101275 listings=50 max_page=2050 allocated_bytes=19844704
+run=2 metadata_reads=101275 listings=50 max_page=2050 allocated_bytes=19845328
+run=3 metadata_reads=101275 listings=50 max_page=2050 allocated_bytes=19844704
+run=4 metadata_reads=101275 listings=50 max_page=2050 allocated_bytes=19844704
+run=5 metadata_reads=101275 listings=50 max_page=2050 allocated_bytes=19845328
+run=6 metadata_reads=101275 listings=50 max_page=2050 allocated_bytes=19844704
+run=7 metadata_reads=101275 listings=50 max_page=2050 allocated_bytes=19844704
+run=8 metadata_reads=101275 listings=50 max_page=2050 allocated_bytes=19845328

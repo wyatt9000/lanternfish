@@ -1,0 +1,180 @@
+{
+  "host": "Linux x64, .NET SDK 10.0.405",
+  "scope": "Managed source-linked fixtures, reference compilation; no real Windows or Xbox run.",
+  "measurement": "Nine synchronous fixture runs after one warmup, tiered compilation disabled. Test-thread bytes only.",
+  "local_candidate": "945395ff623d08cc1c85ea301cdc568a96a34b79",
+  "before": {
+    "sha": "d0c8bd7209fff8fcb07304ceb8f22b0f2557c847",
+    "tree": "6e9329cc016f9de813d84376e75bef2c35368485",
+    "personal": {
+      "total": 76,
+      "passed": 76,
+      "failed": 0,
+      "notExecuted": 0
+    },
+    "player": {
+      "total": 214,
+      "passed": 214,
+      "failed": 0,
+      "notExecuted": 0
+    },
+    "catalog": {
+      "passed": 8,
+      "failed": 0
+    },
+    "usb": {
+      "passed": 6,
+      "failed": 0
+    },
+    "probe": {
+      "passed": 2,
+      "failed": 0
+    },
+    "view": {
+      "passed": 18,
+      "failed": 0
+    },
+    "playback": {
+      "passed": 10,
+      "failed": 0
+    },
+    "browse": {
+      "passed": 14,
+      "failed": 0
+    },
+    "lifetime": {
+      "passed": 17,
+      "failed": 0
+    },
+    "lyrics-cache": {
+      "passed": 8,
+      "failed": 8
+    },
+    "saturated": {
+      "tiny_victims": 3,
+      "saturated_reads": 205963,
+      "evicted": 4,
+      "remaining": 20968928
+    },
+    "lyrics-scheduler": {
+      "passed": 6,
+      "failed": 13
+    },
+    "max_native_providers": 2,
+    "lyrics-player": {
+      "passed": 5,
+      "failed": 1
+    },
+    "closed_lyric_rows": 2000,
+    "measurements": {
+      "measure": {
+        "metadata_reads": 101275,
+        "listings": 50,
+        "max_page": 2050,
+        "allocated_bytes": 19844704
+      },
+      "ticks": {
+        "moving_bytes": 336000,
+        "paused_bytes": 249600,
+        "labels": 1200
+      }
+    },
+    "harness_compilation_warnings": 18
+  },
+  "published": {
+    "sha": "fd6cd9346894b78a8acd9e31eb2d904041fad8f9",
+    "tree": "dde286ec51bcb7e4f00a5371932a0836e65da4c8",
+    "personal": {
+      "total": 76,
+      "passed": 76,
+      "failed": 0,
+      "notExecuted": 0
+    },
+    "player": {
+      "total": 214,
+      "passed": 214,
+      "failed": 0,
+      "notExecuted": 0
+    },
+    "catalog": {
+      "passed": 8,
+      "failed": 0
+    },
+    "usb": {
+      "passed": 6,
+      "failed": 0
+    },
+    "probe": {
+      "passed": 2,
+      "failed": 0
+    },
+    "view": {
+      "passed": 18,
+      "failed": 0
+    },
+    "playback": {
+      "passed": 10,
+      "failed": 0
+    },
+    "browse": {
+      "passed": 14,
+      "failed": 0
+    },
+    "lifetime": {
+      "passed": 17,
+      "failed": 0
+    },
+    "lyrics-cache": {
+      "passed": 16,
+      "failed": 0
+    },
+    "saturated": {
+      "tiny_victims": 35,
+      "saturated_reads": 4097,
+      "evicted": 25,
+      "remaining": 20861416
+    },
+    "lyrics-scheduler": {
+      "passed": 19,
+      "failed": 0
+    },
+    "max_native_providers": 1,
+    "lyrics-player": {
+      "passed": 6,
+      "failed": 0
+    },
+    "closed_lyric_rows": 0,
+    "measurements": {
+      "measure": {
+        "metadata_reads": 2001,
+        "listings": 17,
+        "max_page": 128,
+        "allocated_bytes": 938048
+      },
+      "ticks": {
+        "moving_bytes": 148800,
+        "paused_bytes": 0,
+        "labels": 1200
+      }
+    },
+    "harness_compilation_warnings": 0,
+    "repeat": {
+      "scheduler": {
+        "runs": 3,
+        "passed_per_run": 19
+      },
+      "player": {
+        "runs": 3,
+        "passed_per_run": 6
+      }
+    }
+  },
+  "matched_managed_warning_counts": {
+    "app-debug.log": 48,
+    "app-release.log": 48,
+    "effect-debug.log": 1,
+    "effect-reference-debug.log": 1,
+    "effect-reference-release.log": 1,
+    "effect-release.log": 1
+  }
+}

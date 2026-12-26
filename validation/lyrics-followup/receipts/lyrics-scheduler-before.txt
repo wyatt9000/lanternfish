@@ -1,0 +1,21 @@
+max_native_providers=2 writes=1
+PASS StableDelay
+PASS HiddenSchedule
+FAIL SourceDrains overlap
+FAIL SourceIdentity crossed source identity
+PASS ExternalOptOut
+PASS ExternalOnce
+FAIL ReentrantToast toast after hide
+FAIL RetireOutsideLock cancellation under lock
+FAIL NewSelection overwrote selection
+FAIL ClearPending stuck loading
+FAIL CacheWriteFailure lost provider hit
+FAIL CacheReadFailure cache prevented provider lookup
+FAIL PreventLateFetch late external work
+PASS ExternalCacheHit
+FAIL SwitchSourceOnResume wrong source
+FAIL HiddenGraph hidden document rooted
+FAIL WarmReturn warm external snapshot
+FAIL ColdExternalReturn retained online document
+PASS ColdExternalEvicted
+6/19 passed

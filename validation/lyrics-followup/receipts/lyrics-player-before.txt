@@ -1,0 +1,8 @@
+closed_lyric_rows=2000
+FAIL Overlay closed rows
+PASS SeekAndFollow
+PASS Unsynced
+PASS OffsetAndTies
+PASS FractionalProgress
+PASS HiddenTicks
+5/6 passed

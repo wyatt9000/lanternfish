@@ -1,0 +1,19 @@
+tiny_victims=3
+saturated_reads=205963 evicted=4 remaining=20968928
+PASS MemoryDisk
+PASS NegativeExpiry
+FAIL TrimDuringCommit late write restored memory
+FAIL ClearDuringCommit clear left stale memory
+FAIL CancelHit expected cancellation
+FAIL CancelRead expected cancellation
+FAIL CancelCommit late commit restored memory
+FAIL BusyVictim counted failed delete
+PASS CancelInventory
+PASS FailedCommit
+PASS LargeVictim
+PASS TinyVictims
+PASS CrowdedPages
+FAIL FullCache repeated scan
+FAIL BoundedInventory repeated or unbounded search
+PASS Replacement
+8/16 passed
